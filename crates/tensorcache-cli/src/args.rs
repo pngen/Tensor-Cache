@@ -10,29 +10,37 @@ use tensorcache::dtype::Dtype;
 use tensorcache::error::{Error, Result};
 use tensorcache::geometry::{Layout, Shape};
 
-/// Parse a command line as a subcommand plus a flag map.
-pub fn parse(args: &[String]) -> (String, HashMap<String, String>) {
-    let mut flags: HashMap<String, String> = HashMap::new();
-    let mut sub = String::new();
-    let mut rest: Vec<String> = args.to_vec();
-    if !rest.is_empty() {
-        sub = rest.remove(0);
+/// Parse a command line as a subcommand plus a flag map. Every flag needs a
+/// value, and anything else on the line is an error.
+pub fn parse(args: &[String]) -> Result<(String, HashMap<String, String>)> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(("help".to_string(), HashMap::new()));
     }
-    while !rest.is_empty() {
-        let tok = rest.remove(0);
-        if let Some(stripped) = tok.strip_prefix("--") {
-            let key = stripped.to_string();
-            if rest.is_empty() {
-                flags.insert(key, "true".to_string());
-            } else {
-                let val = rest.remove(0);
-                flags.insert(key, val);
-            }
-        } else {
-            flags.insert("_pos".to_string(), tok);
+    let mut flags: HashMap<String, String> = HashMap::new();
+    let mut rest = args.iter();
+    let sub = rest.next().cloned().unwrap_or_default();
+    while let Some(tok) = rest.next() {
+        let key = tok
+            .strip_prefix("--")
+            .ok_or_else(|| Error::InvalidArgument(format!("unexpected argument '{tok}'")))?;
+        let value = rest
+            .next()
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| Error::InvalidArgument(format!("--{key} needs a value")))?;
+        if flags.insert(key.to_string(), value.clone()).is_some() {
+            return Err(Error::InvalidArgument(format!("--{key} is given twice")));
         }
     }
-    (sub, flags)
+    Ok((sub, flags))
+}
+
+/// Refuse flags that a subcommand does not know. Ignoring one would run the
+/// command with a default the user did not ask for.
+pub fn allow(flags: &HashMap<String, String>, known: &[&str]) -> Result<()> {
+    match flags.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(Error::InvalidArgument(format!("unknown option --{k}"))),
+        None => Ok(()),
+    }
 }
 
 /// Get a required string flag.
@@ -94,11 +102,12 @@ pub fn parse_shape(s: &str) -> Result<Shape> {
     Shape::new(dims)
 }
 
-/// Parse a layout such as "row" (default), "col", or "strided".
-pub fn parse_layout(s: &str) -> Layout {
+/// Parse a layout: "row" (default) or "col".
+pub fn parse_layout(s: &str) -> Result<Layout> {
     match s {
-        "col" | "column" => Layout::ColMajor,
-        _ => Layout::RowMajor,
+        "row" => Ok(Layout::RowMajor),
+        "col" | "column" => Ok(Layout::ColMajor),
+        other => Err(Error::InvalidArgument(format!("unknown layout {other}"))),
     }
 }
 

@@ -8,7 +8,12 @@ block storage.
 ```
 <root>/blocks/<content_hash_hex>     one file per unique block
 <root>/manifests/<object_id_hex>.manifest   one versioned manifest per tensor
+<root>/store.lock                    held while a process has the store open
 ```
+
+One process can have a store open at a time, because the reference counts of
+shared blocks live in that process. Another process waits up to 5 seconds for
+the lock and then reports that the store is in use.
 
 Block filenames are exactly 64 hex characters derived from the SHA-256 of the
 block bytes; any other string is rejected (no path traversal).
@@ -32,6 +37,11 @@ appended; a manifest is rejected if the anchor does not match.
 Commit = write a temp sibling file, `sync_all`, then rename into place (atomic
 replace where the platform supports it). Leftover temp/backup files are cleaned
 up on open and are never treated as committed state.
+
+Deleting works the other way round: the manifest goes first and the blocks
+follow. An interrupted persist or delete can therefore only leave blocks that no
+manifest refers to; opening the store removes them, unless a damaged manifest is
+present whose blocks are unknown.
 
 ## Durable vs caller-owned metadata
 

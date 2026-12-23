@@ -533,9 +533,17 @@ pub fn read_frame(stream: &mut TcpStream) -> Result<Option<(MsgType, Vec<u8>)>> 
     Ok(Some((msg_type, payload)))
 }
 
-/// Write a full frame to a stream, handling partial writes.
+/// Write a full frame to a stream, handling partial writes. A message that the
+/// peer would refuse because of its size is an error, and nothing is written.
 pub fn write_frame(stream: &mut TcpStream, msg: &Message) -> Result<()> {
-    let frame = msg.encode_frame();
+    let body = msg.encode();
+    if body.len() > MAX_FRAME as usize {
+        return Err(Error::Protocol(format!(
+            "message of {} bytes exceeds the frame limit of {MAX_FRAME}",
+            body.len()
+        )));
+    }
+    let frame = encode_frame(msg.msg_type().tag(), &body);
     stream.write_all(&frame)?;
     stream.flush()?;
     Ok(())

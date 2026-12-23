@@ -82,10 +82,11 @@ pub fn validate_block_list(blocks: &[BlockRef], byte_len: u64) -> Result<()> {
                 b.offset, expected
             )));
         }
-        let end = b.offset + b.len;
-        if end > byte_len {
-            return Err(Error::Geometry("block extends past tensor length".into()));
-        }
+        let end = b
+            .offset
+            .checked_add(b.len)
+            .filter(|end| *end <= byte_len)
+            .ok_or_else(|| Error::Geometry("block extends past tensor length".into()))?;
         if !seen.insert((b.offset, b.len)) {
             return Err(Error::Geometry("duplicate block identity".into()));
         }

@@ -68,7 +68,7 @@ cargo build
 cargo test
 ```
 
-Requirements: a stable Rust toolchain (1.75+), no external crates, no network,
+Requirements: a stable Rust toolchain (1.89+), no external crates, no network,
 no telemetry, no account system. Fully local operation is supported.
 
 ### CLI
@@ -85,7 +85,7 @@ target/debug/tensorcache stats --store ./store
 
 ```
 cargo run --example cache_hit --package tensorcache
-cargo run --example compatibility_rejection --package tensorcache
+cargo run --example compat_rejection --package tensorcache
 cargo run --example tiered_residency --package tensorcache
 cargo run --example capacity_pressure --package tensorcache
 cargo run --example crash_recovery --package tensorcache
@@ -114,9 +114,8 @@ tc.verify(&oid)?;                                // integrity across placements
 
 ## Testing
 
-All 96 tests across the workspace pass, including a real multi-process
-coordinator/node integration test and real CUDA validation on an NVIDIA GeForce
-RTX 5090. Run the full workspace suite:
+All 147 tests across the workspace pass, including real multi-process
+coordinator/node tests and real CUDA validation on an NVIDIA GeForce RTX 5090. Run the full workspace suite:
 
 ```
 cargo test --workspace

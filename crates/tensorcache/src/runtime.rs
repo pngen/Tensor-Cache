@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::eviction::{eviction_order, Evictable, EvictionPolicy};
 use crate::hash::Digest;
 use crate::ident::{Address, ObjectId};
-use crate::persistence::{blocks_exist, PersistentStore};
+use crate::persistence::{blocks_exist, PersistentStore, Recovered};
 use crate::planner::{decide, Action, Plan};
 use crate::residency::{classify, MoveFlags, Residency};
 use crate::storage::{chunk, reconstruct, validate_block_list, BlockArena, BlockRef};
@@ -90,11 +90,14 @@ struct Entry {
     created_ns: u64,
     last_use_ns: u64,
     reuse_count: u64,
-    durable: bool,
     flags: MoveFlags,
 }
 
 impl Entry {
+    /// Whether the object survives a restart.
+    fn is_durable(&self) -> bool {
+        self.has_tier(&Tier::Persistent)
+    }
     fn has_tier(&self, t: &Tier) -> bool {
         self.placements.iter().any(|p| &p.tier() == t)
     }
@@ -115,6 +118,9 @@ struct State {
     entries: HashMap<String, Entry>,
     host: BlockArena,
     persistent_refs: HashMap<Digest, u64>,
+    /// Blocks of stored objects that were not loaded, because the budget
+    /// cannot hold them. They stay on disk whatever happens to other objects.
+    unloaded_blocks: HashSet<Digest>,
     storage_used: u64,
     accel_used: u64,
     accounting: Accounting,
@@ -189,6 +195,7 @@ pub struct TensorCache {
     backends: BackendRegistry,
     config: RuntimeConfig,
     persistent: Option<PersistentStore>,
+    startup: RecoveryReport,
 }
 
 impl TensorCache {
@@ -227,7 +234,7 @@ impl TensorCache {
             None => None,
         };
 
-        let tc = TensorCache {
+        let mut tc = TensorCache {
             state: Mutex::new(State {
                 accounting,
                 ..Default::default()
@@ -235,9 +242,15 @@ impl TensorCache {
             backends,
             config,
             persistent,
+            startup: RecoveryReport::default(),
         };
-        tc.recover()?;
+        tc.startup = tc.recover()?;
         Ok(tc)
+    }
+
+    /// What was recovered from the persistent tier when this runtime started.
+    pub fn startup_recovery(&self) -> &RecoveryReport {
+        &self.startup
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -286,6 +299,8 @@ impl TensorCache {
                 payload.len()
             )));
         }
+        // A manifest with an impossible layout could not be read back.
+        compat.layout.validate(&compat.shape)?;
         let numel = compat.shape.numel()?;
         let blocks = chunk(payload, self.config.block_size)?;
         validate_block_list(&blocks, byte_len)?;
@@ -314,23 +329,7 @@ impl TensorCache {
         if !decision.is_admit() {
             return Err(Error::AdmissionRejected(decision.reason()));
         }
-        // Charge the bytes the host arena does not hold yet. Eviction runs
-        // under the same lock and may release blocks this payload shares with
-        // an evicted entry, so the figure is taken again after every round.
-        let mut new_host = unique_new_bytes(&blocks, |h| s.host.contains(h));
-        while new_host > s.accounting.free(TierKind::Host) {
-            let free_before = s.accounting.free(TierKind::Host);
-            self.evict_to_free(&mut s, new_host)?;
-            new_host = unique_new_bytes(&blocks, |h| s.host.contains(h));
-            if s.accounting.free(TierKind::Host) == free_before {
-                break;
-            }
-        }
-        if new_host > s.accounting.free(TierKind::Host) {
-            return Err(Error::AdmissionRejected(
-                "no capacity after eviction".into(),
-            ));
-        }
+        let new_host = self.make_host_room(&mut s, &blocks)?;
         s.accounting.reserve(TierKind::Host, new_host)?;
         let mut acquired = Vec::with_capacity(blocks.len());
         for b in &blocks {
@@ -353,14 +352,11 @@ impl TensorCache {
             created_ns: now_ns(),
             last_use_ns: now_ns(),
             reuse_count: 0,
-            durable: false,
             flags: MoveFlags::default(),
         };
         s.entries.insert(oid.to_hex(), entry);
         let objects = s.object_count + 1;
         s.set_object_count(objects);
-        drop(s);
-        self.enforce_capacity()?;
         Ok(oid)
     }
 
@@ -416,6 +412,16 @@ impl TensorCache {
         })
     }
 
+    /// Return the verified tensor bytes from the best tier that holds them.
+    /// The placements stay as they are, so this needs no free capacity.
+    pub fn read(&self, oid: &ObjectId) -> Result<Vec<u8>> {
+        let s = self.lock();
+        if self.entry_quarantined(&s, oid)? {
+            return Err(Error::Integrity("object is quarantined".into()));
+        }
+        self.materialize_payload(&s, oid)
+    }
+
     /// Materialize the tensor bytes into `tier` and return them.
     pub fn restore(&self, oid: &ObjectId, tier: &Tier) -> Result<Vec<u8>> {
         let mut s = self.lock();
@@ -426,8 +432,6 @@ impl TensorCache {
         if !self.entry_has_tier(&s, oid, tier)? {
             self.add_placement(&mut s, oid, tier, &bytes)?;
         }
-        drop(s);
-        let _ = self.enforce_capacity();
         Ok(bytes)
     }
 
@@ -441,10 +445,7 @@ impl TensorCache {
             return Err(Error::Integrity("object is quarantined".into()));
         }
         let bytes = self.materialize_payload(&s, oid)?;
-        self.add_placement(&mut s, oid, tier, &bytes)?;
-        drop(s);
-        let _ = self.enforce_capacity();
-        Ok(())
+        self.add_placement(&mut s, oid, tier, &bytes)
     }
 
     /// Move a placement from a faster tier to the immediately lower tier,
@@ -473,10 +474,6 @@ impl TensorCache {
             let bytes = self.materialize_payload(&s, oid)?;
             self.add_placement(&mut s, oid, &Tier::Persistent, &bytes)?;
         }
-        if let Some(e) = s.entries.get_mut(&oid.to_hex()) {
-            e.durable = true;
-        }
-        drop(s);
         Ok(())
     }
 
@@ -500,21 +497,27 @@ impl TensorCache {
         Ok(())
     }
 
-    /// Remove an object entirely (free all placements and metadata).
+    /// Remove an object entirely (free all placements and metadata). A stored
+    /// object that could not be loaded, because its record is damaged or the
+    /// budget cannot hold it, is removed from the store.
     pub fn delete(&self, oid: &ObjectId) -> Result<()> {
         let mut s = self.lock();
-        let tiers = self.get_meta(&s, oid)?.placement_tiers();
+        let key = oid.to_hex();
+        if let (false, Some(store)) = (s.entries.contains_key(&key), &self.persistent) {
+            if store.has_manifest(&key)? {
+                // Its blocks go at the next start, when no other object
+                // refers to them.
+                return store.remove_manifest(&key);
+            }
+        }
+        let mut tiers = self.get_meta(&s, oid)?.placement_tiers();
+        // The durable copy goes first. It is the one whose removal can fail,
+        // and then the object is still complete.
+        tiers.sort_by_key(|t| *t != Tier::Persistent);
         for t in tiers {
             self.remove_placement(&mut s, oid, &t)?;
         }
-        if s.entries.remove(&oid.to_hex()).is_some() {
-            let objects = s.object_count.saturating_sub(1);
-            s.set_object_count(objects);
-        }
-        if let Some(st) = &self.persistent {
-            st.remove_manifest(&oid.to_hex()).ok();
-        }
-        drop(s);
+        s.drop_if_absent(&key);
         Ok(())
     }
 
@@ -583,7 +586,7 @@ impl TensorCache {
             created_ns: e.created_ns,
             last_use_ns: e.last_use_ns,
             reuse_count: e.reuse_count,
-            durable: e.durable,
+            durable: e.is_durable(),
             placements: e.placement_tiers(),
             residency: classify(&e.placement_tiers()),
         })
@@ -625,8 +628,15 @@ impl TensorCache {
             Some(s) => s,
             None => return Ok(RecoveryReport { recovered, skipped }),
         };
-        let metas = store.recover();
         let mut s = self.lock();
+        let Recovered { metas, rejected } = store.recover_all();
+        skipped += rejected;
+        // The blocks of a damaged record are unknown, so nothing is removed
+        // while there is one.
+        if rejected == 0 {
+            store.remove_unused_blocks(&metas);
+        }
+        s.unloaded_blocks.clear();
         for meta in metas {
             let oid = match ObjectId::from_hex(&meta.object_id) {
                 Ok(o) => o,
@@ -653,6 +663,8 @@ impl TensorCache {
                 .add_bytes(TierKind::Persistent, new_storage)
                 .is_err()
             {
+                s.unloaded_blocks
+                    .extend(blocks.iter().map(|b| b.content_hash));
                 skipped += 1;
                 continue;
             }
@@ -678,7 +690,6 @@ impl TensorCache {
                 created_ns: meta.created_ns,
                 last_use_ns: now_ns(),
                 reuse_count: 0,
-                durable: true,
                 flags: MoveFlags::default(),
             };
             s.entries.insert(oid.to_hex(), entry);
@@ -780,12 +791,7 @@ impl TensorCache {
         verify_against_blocks(bytes, &blocks)?;
         match tier {
             Tier::Host => {
-                let new_host = unique_new_bytes(&blocks, |h| s.host.contains(h));
-                if new_host > s.accounting.free(TierKind::Host) {
-                    return Err(Error::AdmissionRejected(
-                        "host tier capacity exceeded".into(),
-                    ));
-                }
+                let new_host = self.make_host_room(s, &blocks)?;
                 s.accounting.reserve(TierKind::Host, new_host)?;
                 let mut acquired = Vec::with_capacity(blocks.len());
                 for b in &blocks {
@@ -871,7 +877,9 @@ impl TensorCache {
                         if let Some(r) = s.persistent_refs.get_mut(&b.content_hash) {
                             *r -= 1;
                             if *r == 0 {
-                                let _ = store.remove_block(&b.content_hash);
+                                if !s.unloaded_blocks.contains(&b.content_hash) {
+                                    let _ = store.remove_block(&b.content_hash);
+                                }
                                 s.persistent_refs.remove(&b.content_hash);
                                 s.storage_used = s.storage_used.saturating_sub(b.len);
                             }
@@ -896,6 +904,11 @@ impl TensorCache {
         if let Some(e) = s.entries.get_mut(&oid.to_hex()) {
             let idx = e.placements.iter().position(|p| &p.tier() == tier);
             if let Some(i) = idx {
+                // The manifest goes before the blocks it lists: a crash in
+                // between leaves unused blocks, not a record without data.
+                if let (Tier::Persistent, Some(st)) = (tier, &self.persistent) {
+                    st.remove_manifest(&oid.to_hex())?;
+                }
                 let p = e.placements.remove(i);
                 match p {
                     Placement::Host { block_refs } => {
@@ -917,7 +930,10 @@ impl TensorCache {
                             if let Some(r) = s.persistent_refs.get_mut(&b.content_hash) {
                                 *r -= 1;
                                 if *r == 0 {
-                                    if let Some(st) = &self.persistent {
+                                    if let (Some(st), false) = (
+                                        &self.persistent,
+                                        s.unloaded_blocks.contains(&b.content_hash),
+                                    ) {
                                         let _ = st.remove_block(&b.content_hash);
                                     }
                                     s.persistent_refs.remove(&b.content_hash);
@@ -926,9 +942,6 @@ impl TensorCache {
                                     s.accounting.sub_bytes(TierKind::Persistent, b.len)?;
                                 }
                             }
-                        }
-                        if let Some(st) = &self.persistent {
-                            let _ = st.remove_manifest(&oid.to_hex());
                         }
                     }
                 }
@@ -940,90 +953,51 @@ impl TensorCache {
         )))
     }
 
-    /// Evict the lowest-scoring non-durable host entries until at least
-    /// `needed` bytes of host capacity are free. Runs under the caller's lock.
-    fn evict_to_free(&self, s: &mut State, needed: u64) -> Result<()> {
-        if s.accounting.free(TierKind::Host) >= needed {
-            return Ok(());
+    /// Make room in the host tier for the blocks it does not hold yet, and
+    /// return their size. Evicting an entry may release blocks that the new
+    /// payload shares with it, so the size is taken again after every entry.
+    fn make_host_room(&self, s: &mut State, blocks: &[BlockRef]) -> Result<u64> {
+        let needed = |s: &State| unique_new_bytes(blocks, |h| s.host.contains(h));
+        let mut new_host = needed(s);
+        if new_host <= s.accounting.free(TierKind::Host) {
+            return Ok(new_host);
         }
+        // Nothing is evicted for a payload that can never fit.
         let host_cap = s.accounting.capacity(TierKind::Host);
-        let mut candidates: Vec<Evictable> = Vec::new();
-        for (key, e) in &s.entries {
-            if e.has_tier(&Tier::Host) && !e.durable {
-                candidates.push(Evictable {
-                    object_id: key.clone(),
-                    bytes: e.byte_len,
-                    reuse_count: e.reuse_count,
-                    age_seconds: now_ns().saturating_sub(e.last_use_ns) / 1_000_000_000,
-                    reconstruction_cost_ns: self.config.cost.reconstruct_cost_ns(e.byte_len),
-                    priority: 0,
-                    pressure: s.accounting.used(TierKind::Host) as f64 / host_cap.max(1) as f64,
-                    durable: e.durable,
-                });
+        if unique_new_bytes(blocks, |_| false) > host_cap {
+            return Err(Error::AdmissionRejected(
+                "the object is larger than the host tier".into(),
+            ));
+        }
+        let pressure = s.accounting.used(TierKind::Host) as f64 / host_cap.max(1) as f64;
+        let candidates: Vec<Evictable> = s
+            .entries
+            .iter()
+            .filter(|(_, e)| e.has_tier(&Tier::Host))
+            .map(|(key, e)| Evictable {
+                object_id: key.clone(),
+                bytes: e.byte_len,
+                reuse_count: e.reuse_count,
+                age_seconds: now_ns().saturating_sub(e.last_use_ns) / 1_000_000_000,
+                reconstruction_cost_ns: self.config.cost.reconstruct_cost_ns(e.byte_len),
+                priority: 0,
+                pressure,
+                durable: e.is_durable(),
+            })
+            .collect();
+        for victim in eviction_order(&self.config.eviction, &candidates) {
+            // Only the host copy goes. A durable or device copy stays.
+            let oid = ObjectId::from_hex(&victim.object_id)?;
+            self.remove_placement(s, &oid, &Tier::Host)?;
+            s.drop_if_absent(&victim.object_id);
+            new_host = needed(s);
+            if new_host <= s.accounting.free(TierKind::Host) {
+                return Ok(new_host);
             }
         }
-        let order = eviction_order(&self.config.eviction, &candidates);
-        for e in order {
-            if s.accounting.free(TierKind::Host) >= needed {
-                break;
-            }
-            let oid = ObjectId::from_hex(&e.object_id)?;
-            let tiers = s
-                .entries
-                .get(&e.object_id)
-                .map(|ent| ent.placement_tiers())
-                .unwrap_or_default();
-            for t in tiers {
-                if t == Tier::Persistent {
-                    continue;
-                }
-                let _ = self.remove_placement(s, &oid, &t);
-            }
-            s.drop_if_absent(&e.object_id);
-        }
-        Ok(())
-    }
-
-    /// Enforce host/accelerator capacity by evicting the lowest-scoring entries.
-    fn enforce_capacity(&self) -> Result<()> {
-        let mut s = self.lock();
-        let host_cap = s.accounting.capacity(TierKind::Host);
-        let mut candidates: Vec<Evictable> = Vec::new();
-        for (key, e) in &s.entries {
-            if e.has_tier(&Tier::Host) && !e.durable {
-                candidates.push(Evictable {
-                    object_id: key.clone(),
-                    bytes: e.byte_len,
-                    reuse_count: e.reuse_count,
-                    age_seconds: now_ns().saturating_sub(e.last_use_ns) / 1_000_000_000,
-                    reconstruction_cost_ns: self.config.cost.reconstruct_cost_ns(e.byte_len),
-                    priority: 0,
-                    pressure: s.accounting.used(TierKind::Host) as f64 / host_cap.max(1) as f64,
-                    durable: e.durable,
-                });
-            }
-        }
-        let order = eviction_order(&self.config.eviction, &candidates);
-        for e in order {
-            if s.accounting.used(TierKind::Host) <= host_cap {
-                break;
-            }
-            let oid = ObjectId::from_hex(&e.object_id)?;
-            let tiers = s
-                .entries
-                .get(&e.object_id)
-                .map(|ent| ent.placement_tiers())
-                .unwrap_or_default();
-            for t in tiers {
-                if t == Tier::Persistent {
-                    continue;
-                }
-                let _ = self.remove_placement(&mut s, &oid, &t);
-            }
-            s.drop_if_absent(&e.object_id);
-        }
-        drop(s);
-        Ok(())
+        Err(Error::AdmissionRejected(
+            "no capacity after eviction".into(),
+        ))
     }
 }
 
@@ -1106,7 +1080,7 @@ pub struct ResourceReport {
 }
 
 /// Recovery report.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
     pub recovered: u64,
     pub skipped: u64,

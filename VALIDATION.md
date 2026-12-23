@@ -17,13 +17,16 @@ limitations.
 - `cargo build --release` : clean release build, zero warnings.
 - `cargo build --features cuda -p tensorcache-cli` : builds the CUDA feature.
 - `cargo build --examples --workspace` : all examples build; zero warnings.
-- `cargo test --workspace` : **96 tests pass**, 0 failed, 0 ignored.
+- `cargo test --workspace` : **147 tests pass**, 0 failed, 0 ignored.
 - `cargo test -p tensorcache-cuda` : 2 real CUDA tests pass on the RTX 5090.
-- `cargo test -p tensorcache-cuda --test cuda_runtime` : 1 runtime+CUDA test
-  passes on the RTX 5090.
+- `cargo test -p tensorcache-cuda --test cuda_runtime` : 2 runtime+CUDA tests
+  pass on the RTX 5090.
 - `cargo test -p tensorcache-cli --test distributed` : 1 real multi-process
   coordinator/node test passes (create, distributed transfer/replica,
   migration, stale-owner rejection, coordinator restart w/ snapshot).
+- `cargo test -p tensorcache-cli --test processes` : 10 tests of the command
+  line and of coordinator/node processes pass (option errors, store lock,
+  registration after a coordinator restart, refused snapshot writes).
 - `cargo clippy --workspace --all-targets -- -D warnings` : passes.
 - `cargo clippy -p tensorcache-cli --features cuda --all-targets -- -D warnings`
   : passes.
@@ -92,6 +95,6 @@ environment was not mutated to add them. The mitigation instead relies on:
 - QUIC transport is not implemented (bounded framed TCP is used for 1.0.0).
 - HIP, Level Zero, Metal, and Vulkan are not implemented (the backend contract
   accommodates them); they are not claimed as present.
-- The coordinator snapshot is persisted, but node re-registration after a
-  coordinator restart requires the application to re-establish leases with the
-  new epoch/boot identity.
+- Nodes register again on their own after a coordinator restart, but leases
+  granted before it are void; the application renews them with the new
+  epoch/boot identity.

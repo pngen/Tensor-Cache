@@ -17,9 +17,12 @@
 //! on startup and skipped safely: recovery never invents committed state and
 //! never admits a phantom object.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::compat::CompatKey;
 use crate::error::{Error, Result};
@@ -31,6 +34,12 @@ use crate::wire::{Reader, Writer};
 const MANIFEST_MAGIC: u32 = 0x5443_4D31;
 /// Manifest format version.
 const MANIFEST_VERSION: u8 = 1;
+/// Held for as long as a store is open.
+const LOCK_FILE: &str = "store.lock";
+/// How long opening a store waits for another process to close it.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long a file operation waits for another process to release the file.
+const IN_USE_WAIT: Duration = Duration::from_secs(2);
 
 /// Durable metadata persisted for one tensor entry.
 #[derive(Debug, Clone)]
@@ -46,6 +55,84 @@ pub struct PersistEntryMeta {
     pub blocks: Vec<BlockRef>,
 }
 
+/// The durable state found on disk.
+#[derive(Debug, Default)]
+pub struct Recovered {
+    /// The metadata of every valid manifest.
+    pub metas: Vec<PersistEntryMeta>,
+    /// Manifests that cannot be read or are damaged.
+    pub rejected: u64,
+}
+
+/// Repeat an operation on `path` that another process blocks at this moment. A
+/// reader, a virus scanner or an indexer that has the file open makes Windows
+/// refuse a rename, a removal or an open for a short time.
+fn retry_while_in_use<T>(
+    path: &Path,
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let deadline = Instant::now() + IN_USE_WAIT;
+    loop {
+        match operation() {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                    && Instant::now() < deadline
+                    // Here the refusal is permanent.
+                    && !fs::metadata(path)
+                        .is_ok_and(|m| m.is_dir() || m.permissions().readonly()) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    retry_while_in_use(path, || fs::read(path))
+}
+
+/// Remove a file; one that is already gone is fine.
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    match retry_while_in_use(path, || fs::remove_file(path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Take the lock file of a store. Block reference counts live in the process
+/// that has the store open, so a second process would delete blocks that the
+/// first one still uses.
+fn lock_store(root: &Path) -> Result<fs::File> {
+    let path = root.join(LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::Persistence(format!("open {}: {e}", path.display())))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Error::Persistence(format!(
+                    "the store {} is in use by another process",
+                    root.display()
+                )))
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(Error::Persistence(format!("lock {}: {e}", path.display())))
+            }
+        }
+    }
+}
+
 fn hex_path_valid(p: &str) -> bool {
     p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -55,20 +142,26 @@ pub struct PersistentStore {
     root: PathBuf,
     blocks_dir: PathBuf,
     manifests_dir: PathBuf,
+    /// Keeps other processes out until the store is dropped.
+    _lock: fs::File,
 }
 
 impl PersistentStore {
     /// Open (and if necessary create) a persistent store rooted at `root`.
+    /// Only one process can have a store open; a second one waits a few
+    /// seconds and then gives up.
     pub fn open<P: AsRef<Path>>(root: P) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let blocks_dir = root.join("blocks");
         let manifests_dir = root.join("manifests");
         fs::create_dir_all(&blocks_dir)?;
         fs::create_dir_all(&manifests_dir)?;
+        let lock = lock_store(&root)?;
         let s = PersistentStore {
             root,
             blocks_dir,
             manifests_dir,
+            _lock: lock,
         };
         s.cleanup_incomplete()?;
         Ok(s)
@@ -104,7 +197,7 @@ impl PersistentStore {
         let h = hash(bytes);
         let path = self.block_path(&h)?;
         if path.exists() {
-            let existing = fs::read(&path)?;
+            let existing = read_file(&path)?;
             if existing != bytes {
                 return Err(Error::Persistence(format!(
                     "block {} exists with corrupt contents",
@@ -120,7 +213,7 @@ impl PersistentStore {
     /// Read and verify a block file against its content hash.
     pub fn get_block(&self, content_hash: &Digest) -> Result<Vec<u8>> {
         let path = self.block_path(content_hash)?;
-        let bytes = fs::read(&path)
+        let bytes = read_file(&path)
             .map_err(|e| Error::Reconstruct(format!("block {} missing: {e}", content_hash)))?;
         let actual = hash(&bytes);
         if &actual != content_hash {
@@ -134,10 +227,7 @@ impl PersistentStore {
 
     /// Remove a block file (used during reclamation).
     pub fn remove_block(&self, content_hash: &Digest) -> Result<()> {
-        let path = self.block_path(content_hash)?;
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
+        remove_file(&self.block_path(content_hash)?)?;
         Ok(())
     }
 
@@ -153,16 +243,14 @@ impl PersistentStore {
     /// records.
     pub fn read_manifest(&self, object_id: &str) -> Result<PersistEntryMeta> {
         let path = self.manifest_path(object_id)?;
-        let bytes = fs::read(&path)?;
+        let bytes = read_file(&path)?;
         decode_manifest(&bytes)
     }
 
     /// Remove a manifest (used during reclamation or overwrite).
     pub fn remove_manifest(&self, object_id: &str) -> Result<()> {
-        let path = self.manifest_path(object_id)?;
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
+        remove_file(&self.manifest_path(object_id)?)?;
+        sync_dir(&self.manifests_dir);
         Ok(())
     }
 
@@ -172,9 +260,14 @@ impl PersistentStore {
     }
 
     /// Recover durable state: return the valid manifests, skipping any corrupt,
-    /// truncated or incomplete record. Leftover temp files are removed.
+    /// truncated or incomplete record.
     pub fn recover(&self) -> Vec<PersistEntryMeta> {
-        let mut out = Vec::new();
+        self.recover_all().metas
+    }
+
+    /// Like `recover`, and also tell how many records were skipped.
+    pub fn recover_all(&self) -> Recovered {
+        let mut out = Recovered::default();
         let entries = match fs::read_dir(&self.manifests_dir) {
             Ok(d) => d,
             Err(_) => return out,
@@ -184,13 +277,36 @@ impl PersistentStore {
             if path.extension().and_then(|e| e.to_str()) != Some("manifest") {
                 continue;
             }
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(meta) = decode_manifest(&bytes) {
-                    out.push(meta);
-                }
+            match read_file(&path)
+                .map_err(Error::from)
+                .and_then(|bytes| decode_manifest(&bytes))
+            {
+                Ok(meta) => out.metas.push(meta),
+                Err(_) => out.rejected += 1,
             }
         }
         out
+    }
+
+    /// Remove block files that no manifest refers to. An interrupted persist
+    /// or delete leaves them behind.
+    pub fn remove_unused_blocks(&self, metas: &[PersistEntryMeta]) {
+        let used: HashSet<String> = metas
+            .iter()
+            .flat_map(|m| m.blocks.iter().map(|b| b.content_hash.to_hex()))
+            .collect();
+        let Ok(entries) = fs::read_dir(&self.blocks_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|n| hex_path_valid(n) && !used.contains(n))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Remove temp/leftover files from an interrupted commit.
@@ -230,16 +346,36 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| Error::Persistence("manifest path has no file name".into()))?;
-    let tmp = parent.join(format!("{file_name}.tmp{}", std::process::id()));
-    {
+    // The name is unique to this call, so two writers never share a temp file.
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("{file_name}.tmp{}-{serial}", std::process::id()));
+    let written = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        // The rename replaces an existing file in one step. Removing the old
+        // file first would leave a window in which neither version exists.
+        retry_while_in_use(path, || fs::rename(&tmp, path))
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
-    // The rename replaces an existing file in one step. Removing the old file
-    // first would leave a window in which neither version exists.
-    fs::rename(&tmp, path)?;
+    sync_dir(parent);
     Ok(())
+}
+
+/// Make a rename or removal in `dir` survive a power loss. Windows has no
+/// such call and needs none.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 fn encode_manifest(meta: &PersistEntryMeta) -> Result<Vec<u8>> {
@@ -303,7 +439,8 @@ fn decode_manifest(data: &[u8]) -> Result<PersistEntryMeta> {
             "manifest block count exceeds maximum".into(),
         ));
     }
-    let mut blocks = Vec::with_capacity(block_count as usize);
+    // Every block takes at least 60 bytes of the record.
+    let mut blocks = Vec::with_capacity((block_count as usize).min(body.len() / 60));
     for _ in 0..block_count {
         let hash_bytes = r.bytes()?;
         if hash_bytes.len() != 32 {

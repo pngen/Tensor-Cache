@@ -1,7 +1,7 @@
 //! Runtime + real CUDA integration: promote/restore/verify/demote a tensor
 //! through the accelerator (CUDA) tier.
 
-use tensorcache::backend::BackendId;
+use tensorcache::backend::{Backend, BackendId};
 use tensorcache::compat::CompatKey;
 use tensorcache::dtype::Dtype;
 use tensorcache::geometry::{Layout, Shape};
@@ -50,4 +50,29 @@ fn runtime_promote_restore_verify_demote_to_cuda() {
     tc.demote(&oid, &accel).unwrap();
     assert!(!tc.metadata(&oid).unwrap().placements.contains(&accel));
     assert_eq!(tc.resources().accel_used, 0);
+}
+
+#[test]
+fn a_new_device_buffer_is_zeroed() {
+    let cuda = match CudaBackend::new(0, 1 << 28) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("CUDA unavailable ({e}); skipping");
+            return;
+        }
+    };
+    const BYTES: usize = 64 << 10;
+    // CUDA hands out freed memory again as it is while another buffer keeps
+    // the block in use; a block without any buffer is given back and cleared.
+    let neighbour = cuda.allocate(BYTES).unwrap();
+    for _ in 0..4 {
+        let mut used = cuda.allocate(BYTES).unwrap();
+        let mut content = vec![1u8; BYTES];
+        cuda.device_to_host(&used, &mut content).unwrap();
+        assert!(content.iter().all(|b| *b == 0), "old content is visible");
+        cuda.fill(&mut used, BYTES, 0xab).unwrap();
+        cuda.free(used).unwrap();
+    }
+    cuda.free(neighbour).unwrap();
+    assert_eq!(cuda.bytes_allocated(), 0);
 }

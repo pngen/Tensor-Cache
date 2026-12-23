@@ -6,8 +6,8 @@ mod server;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let (sub, flags) = args::parse(&argv);
-    let code = match commands::dispatch(&sub, &flags) {
+    let result = args::parse(&argv).and_then(|(sub, flags)| commands::dispatch(&sub, &flags));
+    let code = match result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e}");

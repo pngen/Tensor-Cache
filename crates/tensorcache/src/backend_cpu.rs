@@ -42,18 +42,20 @@ impl Backend for CpuBackend {
     }
 
     fn allocate(&self, bytes: usize) -> Result<DeviceBuffer> {
-        let before = self.allocated.load(Ordering::SeqCst);
-        let after = before
-            .checked_add(bytes as u64)
-            .ok_or_else(|| Error::Backend("CPU device byte accounting overflow".into()))?;
-        if after > self.capacity {
-            return Err(Error::Backend(format!(
-                "CPU device allocation of {bytes} bytes would exceed capacity {}",
-                self.capacity
-            )));
-        }
+        // Checked and charged in one step, so that two threads cannot both
+        // take the last bytes.
+        self.allocated
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(bytes as u64)
+                    .filter(|after| *after <= self.capacity)
+            })
+            .map_err(|_| {
+                Error::Backend(format!(
+                    "CPU device allocation of {bytes} bytes would exceed capacity {}",
+                    self.capacity
+                ))
+            })?;
         let v = vec![0u8; bytes];
-        self.allocated.store(after, Ordering::SeqCst);
         Ok(DeviceBuffer {
             backend: self.id.clone(),
             bytes,

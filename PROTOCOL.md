@@ -60,6 +60,13 @@ allocation, so a peer cannot force a huge allocation.
 - Each connection is served by its own thread; the server reads one frame,
   dispatches it, writes zero or more response frames, and continues until the
   peer closes or a protocol error occurs.
+- At most 256 connections are served at a time, and a connection without a
+  request for 120 seconds is closed.
+- An answer that would exceed the frame limit is replaced by an `Error` with code
+  `protocol`.
+- A node sends a `Heartbeat` every 2 seconds. The coordinator answers `Hello`, or
+  an `Error` when it does not know the node or the epoch is stale; the node then
+  registers again.
 - Node-to-node object transfer (Fetch / Store) and coordinator-driven migration
   reuse this framing.
 

@@ -8,7 +8,7 @@
 //! is wired up by the CLI, while this module holds the protocol logic and the
 //! coordinator/peer interactions.
 
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::compat::CompatKey;
@@ -18,6 +18,30 @@ use crate::ident::{Address, ObjectId};
 use crate::protocol::{read_frame, write_frame, Message};
 use crate::runtime::TensorCache;
 use crate::tiers::Tier;
+
+/// How long a node waits for a peer or the coordinator: to connect, and for
+/// each part of a request or an answer.
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connect to a coordinator or node with a bounded wait for the connection and
+/// for every read and write on it.
+pub fn connect(addr: &str, timeout: Duration) -> Result<TcpStream> {
+    let mut last = Error::Io(format!("{addr} has no address"));
+    let resolved = addr
+        .to_socket_addrs()
+        .map_err(|e| Error::Io(format!("{addr}: {e}")))?;
+    for socket in resolved {
+        match TcpStream::connect_timeout(&socket, RPC_TIMEOUT) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                return Ok(stream);
+            }
+            Err(e) => last = Error::Io(format!("{socket}: {e}")),
+        }
+    }
+    Err(last)
+}
 
 /// A storage node identity and coordinator binding.
 pub struct Node {
@@ -46,11 +70,7 @@ impl Node {
     }
 
     fn connect(&self, addr: &str) -> Result<TcpStream> {
-        let socket: std::net::SocketAddr = addr
-            .parse::<std::net::SocketAddr>()
-            .map_err(|e| Error::Io(e.to_string()))?;
-        TcpStream::connect_timeout(&socket, Duration::from_secs(30))
-            .map_err(|e| Error::Io(e.to_string()))
+        connect(addr, RPC_TIMEOUT)
     }
 
     /// A one-request/one-response exchange with the coordinator.
@@ -68,6 +88,41 @@ impl Node {
             node_id: self.node_id.clone(),
             addr: self.node_addr.clone(),
         })
+    }
+
+    /// Tell the coordinator that this node is alive in `epoch`, and register
+    /// again when the coordinator does not know it, as after a restart.
+    /// Returns the current epoch.
+    pub fn keep_registered(&self, epoch: u64) -> Result<u64> {
+        let alive = Message::Heartbeat {
+            node_id: self.node_id.clone(),
+            epoch,
+        };
+        let reply = match self.coordinator_roundtrip(&alive)? {
+            Message::Error { .. } => self.register()?,
+            other => other,
+        };
+        match reply {
+            Message::Hello { epoch, .. } => Ok(epoch),
+            Message::Error { message, .. } => Err(Error::Authority(message)),
+            other => Err(Error::Protocol(format!(
+                "unexpected heartbeat reply {:?}",
+                other.msg_type()
+            ))),
+        }
+    }
+
+    /// Whether this node holds the object for exactly this compatibility key.
+    /// `Ok(false)` means it does not hold the object at all.
+    fn holds(&self, oid: &ObjectId, compat: &CompatKey) -> Result<bool> {
+        match self.tc.entry_compat_id(oid) {
+            Ok(stored) if stored == compat.compat_id() => Ok(true),
+            Ok(_) => Err(Error::Compatibility(format!(
+                "object {oid} is not compatible with request"
+            ))),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Handle an inbound message on the peer/client server, returning responses.
@@ -105,7 +160,7 @@ impl Node {
                                 "store conflicts with an existing incompatible object".into(),
                             ));
                         }
-                        let existing = self.tc.restore(&oid, &Tier::Host)?;
+                        let existing = self.tc.read(&oid)?;
                         if existing != *data {
                             return Err(Error::Integrity(
                                 "store payload differs from the existing object".into(),
@@ -121,15 +176,36 @@ impl Node {
                     generation: *generation,
                     compat: compat.clone(),
                 })?;
-                if let Message::LookupResult { found: false, .. } = lk {
-                    let _ = self.coordinator_roundtrip(&Message::Create {
-                        namespace: namespace.clone(),
-                        key: key.clone(),
-                        generation: *generation,
-                        byte_len: data.len() as u64,
-                        compat: compat.clone(),
-                        node_id: self.node_id.clone(),
-                    })?;
+                let answer = match lk {
+                    Message::LookupResult { found: false, .. } => {
+                        self.coordinator_roundtrip(&Message::Create {
+                            namespace: namespace.clone(),
+                            key: key.clone(),
+                            generation: *generation,
+                            byte_len: data.len() as u64,
+                            compat: compat.clone(),
+                            node_id: self.node_id.clone(),
+                        })?
+                    }
+                    other => other,
+                };
+                match answer {
+                    Message::LookupResult { .. } | Message::CreateAck { .. } => {}
+                    // Another node became the owner in the meantime; this one
+                    // holds a replica.
+                    Message::Error { code, .. } if code == "authority" => {}
+                    // Without an owner on record nobody would find the object.
+                    Message::Error { message, .. } => {
+                        return Err(Error::Protocol(format!(
+                            "the coordinator did not record the object: {message}"
+                        )))
+                    }
+                    other => {
+                        return Err(Error::Protocol(format!(
+                            "unexpected coordinator reply {:?}",
+                            other.msg_type()
+                        )))
+                    }
                 }
                 let _ = source;
                 Ok(vec![Message::StoreAck {
@@ -138,15 +214,16 @@ impl Node {
             }
             Message::Fetch { object_id, compat } => {
                 let oid = ObjectId::from_hex(object_id)?;
-                let stored = self.tc.entry_compat_id(&oid)?;
-                let req_compat = CompatKey::decode(compat)?;
-                if stored != req_compat.compat_id() {
-                    return Err(Error::Compatibility(format!(
-                        "object {oid} is not compatible with request"
-                    )));
-                }
                 // Only serve if the object is actually present.
-                let bytes = self.tc.restore(&oid, &Tier::Host)?;
+                if !self.holds(&oid, &CompatKey::decode(compat)?)? {
+                    return Err(Error::NotFound(format!("object {oid}")));
+                }
+                // A host copy serves the next request faster, but the host tier
+                // may have no room for one.
+                let bytes = self
+                    .tc
+                    .restore(&oid, &Tier::Host)
+                    .or_else(|_| self.tc.read(&oid))?;
                 let crc = crc32c(&bytes);
                 Ok(vec![Message::FetchReply {
                     object_id: object_id.clone(),
@@ -173,23 +250,31 @@ impl Node {
                         owner_addr,
                         generation,
                     } => {
+                        let compat_key = CompatKey::decode(compat)?;
+                        let oid =
+                            Address::new(namespace.clone(), key.clone(), generation).object_id();
+                        let held = self.holds(&oid, &compat_key)?;
+                        if held {
+                            // Counts as a reuse, which keeps the object longer.
+                            let _ = self.tc.lookup(namespace, key, generation, &compat_key);
+                        }
                         if owner.as_deref() == Some(self.node_id.as_str()) {
+                            // An owner that evicted the object, or lost it in
+                            // a restart, has nothing to offer: it is a miss.
                             Ok(vec![Message::LookupResult {
-                                found: true,
-                                owner,
-                                owner_addr: Some(self.node_addr.clone()),
+                                found: held,
+                                owner: owner.filter(|_| held),
+                                owner_addr: held.then(|| self.node_addr.clone()),
                                 generation,
                             }])
                         } else if let Some(addr) = owner_addr {
                             // Fetch from the owner and store a local replica.
-                            let oid_hex = Address::new(namespace.clone(), key.clone(), generation)
-                                .object_id()
-                                .to_hex();
-                            let data = self.fetch_from(&addr, &oid_hex, compat)?;
-                            let compat_key = CompatKey::decode(compat)?;
-                            let _ = self
-                                .tc
-                                .register(namespace, key, generation, compat_key, &data);
+                            if !held {
+                                let data = self.fetch_from(&addr, &oid.to_hex(), compat)?;
+                                let _ = self
+                                    .tc
+                                    .register(namespace, key, generation, compat_key, &data);
+                            }
                             Ok(vec![Message::LookupResult {
                                 found: true,
                                 owner,
@@ -355,7 +440,7 @@ impl Node {
                 let oid = ObjectId::from_hex(&object_id)?;
                 let meta = self.tc.metadata(&oid)?;
                 let compat = self.tc.entry_compat(&oid)?;
-                let data = self.tc.restore(&oid, &Tier::Host)?;
+                let data = self.tc.read(&oid)?;
                 self.store_to(
                     &new_owner_addr,
                     &meta.namespace,

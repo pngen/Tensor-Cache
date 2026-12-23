@@ -63,7 +63,7 @@ supplied (see `PERSISTENCE.md`).
 
 ```
 cargo build -p tensorcache-cli --features cuda
-cargo test -p tensorcache-cuda --features cuda
+cargo test -p tensorcache-cuda
 ```
 
 The `cuda` feature is optional and loads the CUDA runtime dynamically; the core

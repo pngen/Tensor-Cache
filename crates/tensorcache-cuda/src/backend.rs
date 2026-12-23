@@ -49,6 +49,16 @@ impl CudaBackend {
         })
     }
 
+    /// Select this backend's device on the calling thread. The selection is
+    /// per thread, and calls on any other thread would use device 0.
+    fn select_device(&self) -> Result<()> {
+        let rc = unsafe { (self.api.set_device)(self.id.device as i32) };
+        if rc != 0 {
+            return Err(self.api.err(rc, "cudaSetDevice"));
+        }
+        Ok(())
+    }
+
     /// The number of CUDA devices available, if the runtime is present.
     pub fn device_count() -> Result<i32> {
         let api = load().ok_or_else(|| Error::Backend("CUDA runtime library not found".into()))?;
@@ -89,22 +99,33 @@ impl Backend for CudaBackend {
                 handle: DeviceHandle::Opaque(0),
             });
         }
-        let before = self.allocated.load(Ordering::SeqCst);
-        let after = before
-            .checked_add(bytes as u64)
-            .ok_or_else(|| Error::Backend("CUDA byte accounting overflow".into()))?;
-        if after > self.capacity {
-            return Err(Error::Backend(format!(
-                "CUDA allocation of {bytes} bytes would exceed capacity {}",
-                self.capacity
-            )));
-        }
+        self.select_device()?;
+        // Charged first, so that two threads cannot both take the last bytes.
+        self.allocated
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(bytes as u64)
+                    .filter(|after| *after <= self.capacity)
+            })
+            .map_err(|_| {
+                Error::Backend(format!(
+                    "CUDA allocation of {bytes} bytes would exceed capacity {}",
+                    self.capacity
+                ))
+            })?;
         let mut ptr: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { (self.api.malloc)(&mut ptr, bytes) };
+        let mut rc = unsafe { (self.api.malloc)(&mut ptr, bytes) };
+        if rc == 0 && !ptr.is_null() {
+            // The contract promises zeroed memory; CUDA returns what the last
+            // owner left there.
+            rc = unsafe { (self.api.memset)(ptr, 0, bytes) };
+            if rc != 0 {
+                unsafe { (self.api.free)(ptr) };
+            }
+        }
         if rc != 0 || ptr.is_null() {
+            self.allocated.fetch_sub(bytes as u64, Ordering::SeqCst);
             return Err(self.api.err(rc, "cudaMalloc"));
         }
-        self.allocated.store(after, Ordering::SeqCst);
         Ok(DeviceBuffer {
             backend: self.id.clone(),
             bytes,
@@ -119,6 +140,7 @@ impl Backend for CudaBackend {
         if dev.bytes == 0 {
             return Ok(());
         }
+        self.select_device()?;
         let rc = unsafe {
             (self.api.memcpy)(
                 dev_ptr(dev)?,
@@ -140,6 +162,7 @@ impl Backend for CudaBackend {
         if dev.bytes == 0 {
             return Ok(());
         }
+        self.select_device()?;
         let rc = unsafe {
             (self.api.memcpy)(
                 host.as_mut_ptr() as *mut c_void,
@@ -164,6 +187,7 @@ impl Backend for CudaBackend {
         if data.is_empty() {
             return Ok(());
         }
+        self.select_device()?;
         let base = dev_ptr(dev)? as *mut u8;
         let dst = unsafe { base.add(offset) } as *mut c_void;
         let rc = unsafe {
@@ -190,6 +214,7 @@ impl Backend for CudaBackend {
         if data.is_empty() {
             return Ok(());
         }
+        self.select_device()?;
         let base = dev_ptr(dev)? as *const u8;
         let src = unsafe { base.add(offset) } as *const c_void;
         let rc = unsafe {
@@ -213,6 +238,7 @@ impl Backend for CudaBackend {
         if bytes == 0 {
             return Ok(());
         }
+        self.select_device()?;
         let rc = unsafe { (self.api.memset)(dev_ptr(dev)?, value as i32, bytes) };
         if rc != 0 {
             return Err(self.api.err(rc, "cudaMemset"));
@@ -224,6 +250,7 @@ impl Backend for CudaBackend {
         if dev.bytes == 0 {
             return Ok(());
         }
+        self.select_device()?;
         let ptr = match dev.handle {
             DeviceHandle::Opaque(p) => p as *mut c_void,
             _ => return Err(Error::Backend("not a CUDA buffer".into())),

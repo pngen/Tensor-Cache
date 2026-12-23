@@ -146,10 +146,53 @@ impl Coordinator {
         self.objects.len()
     }
 
+    fn hello(&self, node_id: &str, addr: &str) -> Message {
+        Message::Hello {
+            epoch: self.epoch.value(),
+            boot_id: self.boot_id.as_str().to_string(),
+            node_id: node_id.to_string(),
+            addr: addr.to_string(),
+            lease_ns: self.lease_ns,
+        }
+    }
+
     fn object_id(namespace: &str, key: &str, generation: u64) -> String {
         Address::new(namespace.to_string(), key.to_string(), generation)
             .object_id()
             .to_hex()
+    }
+
+    /// Handle one inbound message and store a change of ownership in the
+    /// snapshot before it is acknowledged. A change that cannot be stored is
+    /// taken back: after a restart nobody would know about it.
+    pub fn handle_durable(
+        &mut self,
+        msg: &Message,
+        snapshot: Option<&Path>,
+    ) -> Result<Vec<Message>> {
+        let id = match msg {
+            Message::Create {
+                namespace,
+                key,
+                generation,
+                ..
+            } => Self::object_id(namespace, key, *generation),
+            Message::MigrateAck { object_id, .. } => object_id.clone(),
+            _ => return self.handle(msg),
+        };
+        let object = self.objects.get(&id).cloned();
+        let migration = self.migrations.get(&id).cloned();
+        let replies = self.handle(msg)?;
+        let version = |o: &ObjectState| (o.owner.clone(), o.fence);
+        let changed = self.objects.get(&id).map(version) != object.as_ref().map(version);
+        if let (true, Some(path)) = (changed, snapshot) {
+            if let Err(e) = self.save_state(path) {
+                restore(&mut self.objects, &id, object);
+                restore(&mut self.migrations, &id, migration);
+                return Err(e);
+            }
+        }
+        Ok(replies)
     }
 
     /// Handle one inbound message, returning any responses to write back to the
@@ -158,13 +201,7 @@ impl Coordinator {
         match msg {
             Message::Register { node_id, addr } => {
                 self.nodes.insert(node_id.clone(), addr.clone());
-                Ok(vec![Message::Hello {
-                    epoch: self.epoch.value(),
-                    boot_id: self.boot_id.as_str().to_string(),
-                    node_id: node_id.clone(),
-                    addr: addr.clone(),
-                    lease_ns: self.lease_ns,
-                }])
+                Ok(vec![self.hello(node_id, addr)])
             }
             Message::Create {
                 namespace,
@@ -305,13 +342,35 @@ impl Coordinator {
                 self.migrations.remove(object_id);
                 Ok(vec![])
             }
-            Message::Heartbeat { .. } => Ok(vec![]),
+            Message::Heartbeat { node_id, epoch } => {
+                // After a restart the addresses of the nodes are unknown. The
+                // error makes the node register again.
+                let addr = self
+                    .nodes
+                    .get(node_id)
+                    .ok_or_else(|| Error::NotFound(format!("node {node_id} is not registered")))?;
+                if *epoch != self.epoch.value() {
+                    return Err(Error::Authority(format!(
+                        "stale epoch {epoch} (current {})",
+                        self.epoch.value()
+                    )));
+                }
+                Ok(vec![self.hello(node_id, addr)])
+            }
             _ => Ok(vec![Message::Error {
                 code: "unsupported".into(),
                 message: format!("coordinator does not handle {}", msg.msg_type().tag()),
             }]),
         }
     }
+}
+
+/// Put back what a map held for `id` before a change.
+fn restore<T>(map: &mut HashMap<String, T>, id: &str, before: Option<T>) {
+    match before {
+        Some(value) => map.insert(id.to_string(), value),
+        None => map.remove(id),
+    };
 }
 
 fn now_ns() -> u64 {

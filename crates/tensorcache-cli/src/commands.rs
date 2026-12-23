@@ -11,7 +11,41 @@ use tensorcache::tiers::Tier;
 
 use crate::args;
 
+/// Options that describe the compatibility key of a tensor.
+const COMPAT: [&str; 8] = [
+    "dtype",
+    "shape",
+    "layout",
+    "model",
+    "revision",
+    "runtime",
+    "op",
+    "precision",
+];
+
 pub fn dispatch(sub: &str, flags: &HashMap<String, String>) -> Result<()> {
+    let address = ["store", "capacity", "namespace", "key", "generation"];
+    let known: Vec<&str> = match sub {
+        "create" => [&address[..], &COMPAT, &["file", "fill"]].concat(),
+        "lookup" => [&address[..], &COMPAT].concat(),
+        "list" | "stats" => vec!["store", "capacity"],
+        "persist" | "evict" | "delete" | "verify" => vec!["store", "capacity", "object"],
+        "promote" | "demote" | "replicate" => vec!["store", "capacity", "object", "tier"],
+        "restore" => vec!["store", "capacity", "object", "tier", "out"],
+        "benchmark" => vec!["store", "objects", "bytes"],
+        "migrate" => vec!["node-addr", "object", "to", "to-addr", "fence"],
+        "coordinator" => vec!["listen", "lease-ns", "snapshot"],
+        "node" => vec![
+            "id",
+            "listen",
+            "coordinator",
+            "store",
+            "lease-ns",
+            "capacity",
+        ],
+        _ => vec![],
+    };
+    args::allow(flags, &known)?;
     match sub {
         "" | "help" | "--help" | "-h" => print_help(),
         "create" => cmd_create(flags),
@@ -42,7 +76,7 @@ fn print_help() -> Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     println!("Usage: tensorcache <subcommand> [--flag value ...]");
-    println!("  coordinator --listen ADDR [--lease-ns NS] [--snapshot DIR]");
+    println!("  coordinator --listen ADDR [--lease-ns NS] [--snapshot FILE]");
     println!("  node --id ID --listen ADDR --coordinator ADDR --store DIR [--capacity BYTES]");
     println!("  create --store DIR --namespace NS --key K [--generation G] [--dtype D] --shape RXC --file F");
     println!(
@@ -62,7 +96,17 @@ fn open_store(dir: &str, capacity: u64) -> Result<TensorCache> {
         persistent_path: Some(PathBuf::from(dir)),
         ..Default::default()
     };
-    TensorCache::new(config)
+    let tc = TensorCache::new(config)?;
+    report_skipped(&tc);
+    Ok(tc)
+}
+
+/// Tell the user about stored objects that this run cannot use.
+pub fn report_skipped(tc: &TensorCache) {
+    let skipped = tc.startup_recovery().skipped;
+    if skipped > 0 {
+        eprintln!("warning: {skipped} stored object(s) are damaged or exceed the storage capacity and were skipped");
+    }
 }
 
 fn build_compat(flags: &HashMap<String, String>) -> Result<CompatKey> {
@@ -74,7 +118,7 @@ fn build_compat(flags: &HashMap<String, String>) -> Result<CompatKey> {
         Some(s) => args::parse_shape(s)?,
         None => tensorcache::geometry::Shape::new(vec![])?,
     };
-    let layout = args::parse_layout(args::opt(flags, "layout").unwrap_or("row"));
+    let layout = args::parse_layout(args::opt(flags, "layout").unwrap_or("row"))?;
     let mut compat = CompatKey {
         dtype,
         shape,
@@ -256,6 +300,9 @@ fn cmd_verify(flags: &HashMap<String, String>) -> Result<()> {
 fn cmd_benchmark(flags: &HashMap<String, String>) -> Result<()> {
     let store = args::req(flags, "store")?;
     let n = args::num(flags, "objects", 2000)? as usize;
+    if n == 0 {
+        return Err(Error::InvalidArgument("--objects must not be 0".into()));
+    }
     let bytes = args::num(flags, "bytes", 4096)? as usize;
     let tc = open_store(store, 1 << 30)?;
     let compat = CompatKey {
@@ -277,7 +324,7 @@ fn cmd_benchmark(flags: &HashMap<String, String>) -> Result<()> {
     let t1 = std::time::Instant::now();
     let mut hits = 0u64;
     for o in &oids {
-        let meta = tc.metadata(o).unwrap();
+        let meta = tc.metadata(o)?;
         if tc.lookup("bench", &meta.key, 0, &compat).is_ok() {
             hits += 1;
         }

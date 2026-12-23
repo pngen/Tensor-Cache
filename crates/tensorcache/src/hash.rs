@@ -58,7 +58,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Parse a hex string of even length, rejecting invalid characters.
 pub fn parse_hex(s: &str) -> Result<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(Error::InvalidArgument("hex string has odd length".into()));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);

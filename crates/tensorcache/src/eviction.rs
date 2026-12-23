@@ -55,22 +55,23 @@ impl Default for EvictionPolicy {
 
 /// Compute a deterministic keep-score (higher = keep).
 pub fn keep_score(policy: &EvictionPolicy, e: &Evictable) -> i64 {
-    let mut score: i64 = 0;
-    score += (e.reuse_count as i64).saturating_mul(policy.reuse_weight as i64);
-    score += (e.reconstruction_cost_ns as i64).saturating_mul(policy.reconstruct_weight as i64);
+    let weighted = |value: u64, weight: u64| (value as i128).saturating_mul(weight as i128);
+    let mut score = weighted(e.reuse_count, policy.reuse_weight);
+    score = score.saturating_add(weighted(
+        e.reconstruction_cost_ns,
+        policy.reconstruct_weight,
+    ));
     // Age penalty: older objects drop in score.
-    score -= (e.age_seconds as i64).saturating_mul(policy.age_weight as i64);
+    score = score.saturating_sub(weighted(e.age_seconds, policy.age_weight));
     // Size penalty: larger objects are more expensive to keep.
-    score -= (e.bytes as i64)
-        .saturating_div(1024)
-        .saturating_mul(policy.size_weight as i64);
-    // Durable objects are protected.
+    score = score.saturating_sub(weighted(e.bytes / 1024, policy.size_weight));
+    // Durable objects are kept longer.
     if e.durable {
-        score += policy.durable_bonus as i64;
+        score = score.saturating_add(policy.durable_bonus as i128);
     }
     // Priority is a strong positive influence.
-    score += (e.priority as i64).saturating_mul(policy.priority_weight as i64);
-    score
+    score = score.saturating_add(weighted(e.priority as u64, policy.priority_weight));
+    score.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 /// Order eviction candidates by ascending keep-score (evict cheapest to keep

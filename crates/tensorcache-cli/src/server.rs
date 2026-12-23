@@ -1,18 +1,32 @@
 //! Coordinator and node server processes, plus the client-driven migrate
 //! command. These run as independent OS processes over TCP.
 
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tensorcache::coordinator::Coordinator;
 use tensorcache::error::{Error, Result};
-use tensorcache::node::Node;
+use tensorcache::node::{connect, Node};
 use tensorcache::protocol::{read_frame, write_frame, Message};
 use tensorcache::runtime::RuntimeConfig;
 use tensorcache::runtime::TensorCache;
 
 use crate::args;
+
+/// Connections that a coordinator or node serves at the same time.
+const MAX_CONNECTIONS: usize = 256;
+/// A connection without a request for this long is closed.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a peer may take to accept a part of an answer.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause after a failed accept, for example when no handle is left.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
+/// Time between two heartbeats of a node.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Client-driven migration: send a Migrate request to a node and await ack.
 pub fn cmd_migrate(flags: &std::collections::HashMap<String, String>) -> Result<()> {
@@ -21,7 +35,8 @@ pub fn cmd_migrate(flags: &std::collections::HashMap<String, String>) -> Result<
     let new_owner = args::req(flags, "to")?;
     let to_addr = args::req(flags, "to-addr")?;
     let fence = args::num(flags, "fence", 0)?;
-    let mut stream = TcpStream::connect(node_addr)?;
+    // The node answers when the whole object has been moved.
+    let mut stream = connect(node_addr, Duration::from_secs(180))?;
     write_frame(
         &mut stream,
         &Message::Migrate {
@@ -57,47 +72,72 @@ fn open_store(dir: &str, capacity: u64) -> Result<TensorCache> {
         ..Default::default()
     };
     #[cfg(feature = "cuda")]
-    {
+    let tc = {
         let cuda = tensorcache_cuda::CudaBackend::new(0, capacity.max(1 << 20))?;
-        TensorCache::with_backends(config, vec![Box::new(cuda)])
-    }
+        TensorCache::with_backends(config, vec![Box::new(cuda)])?
+    };
     #[cfg(not(feature = "cuda"))]
-    {
-        TensorCache::new(config)
-    }
+    let tc = TensorCache::new(config)?;
+    crate::commands::report_skipped(&tc);
+    Ok(tc)
 }
 
-/// Run the coordinator server process.
-pub fn run_coordinator(flags: &std::collections::HashMap<String, String>) -> Result<()> {
-    let listen = args::req(flags, "listen")?;
-    let lease_ns = args::num(flags, "lease-ns", 20_000_000_000)?;
-    let mut coord = Coordinator::new(lease_ns);
-    let snap = args::opt(flags, "snapshot").map(PathBuf::from);
-    if let Some(p) = &snap {
-        coord.load_state(p)?;
+/// Write a line to the log. A closed log must not end the process.
+fn log(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "tensorcache {line}");
+}
+
+/// Accept connections for ever and answer each one on its own thread.
+/// `answer` gets the address of the peer and the request.
+fn serve<F>(listener: TcpListener, answer: F) -> Result<()>
+where
+    F: Fn(IpAddr, Message) -> Result<Vec<Message>> + Send + Sync + 'static,
+{
+    /// Gives the place of a connection back, also after a panic.
+    struct Place(Arc<AtomicUsize>);
+    impl Drop for Place {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
-    let coord = Arc::new(Mutex::new(coord));
-    let listener = TcpListener::bind(listen)?;
-    eprintln!("tensorcache coordinator listening on {listen} (lease {lease_ns}ns)");
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
+    let answer = Arc::new(answer);
+    let open = Arc::new(AtomicUsize::new(0));
+    loop {
+        let (stream, peer) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(_) => {
+                std::thread::sleep(ACCEPT_RETRY_DELAY);
+                continue;
+            }
         };
-        let coord = Arc::clone(&coord);
-        let snap = snap.clone();
-        std::thread::spawn(move || {
-            let _ = serve_coordinator_connection(stream, &coord, snap.as_deref());
+        open.fetch_add(1, Ordering::SeqCst);
+        let place = Place(Arc::clone(&open));
+        if open.load(Ordering::SeqCst) > MAX_CONNECTIONS {
+            continue; // Closes the connection.
+        }
+        let answer = Arc::clone(&answer);
+        // Without a thread for it, the connection is closed as well.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _place = place;
+            let _ = serve_connection(stream, peer.ip(), &*answer);
         });
     }
-    Ok(())
 }
 
-fn serve_coordinator_connection(
+fn error_message(e: &Error) -> Message {
+    Message::Error {
+        code: e.kind().into(),
+        message: e.to_string(),
+    }
+}
+
+fn serve_connection(
     mut stream: TcpStream,
-    coord: &Mutex<Coordinator>,
-    snap: Option<&Path>,
+    peer: IpAddr,
+    answer: &dyn Fn(IpAddr, Message) -> Result<Vec<Message>>,
 ) -> Result<()> {
+    stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     while let Ok(Some((t, payload))) = read_frame(&mut stream) {
         let msg = match Message::decode(t, &payload) {
             Ok(m) => m,
@@ -112,25 +152,55 @@ fn serve_coordinator_connection(
                 break;
             }
         };
-        let responses = {
-            let mut g = coord.lock().unwrap_or_else(|p| p.into_inner());
-            let r = match g.handle(&msg) {
-                Ok(r) => r,
-                Err(e) => vec![Message::Error {
-                    code: e.kind().into(),
-                    message: e.to_string(),
-                }],
-            };
-            if let Some(p) = snap {
-                let _ = g.save_state(p);
-            }
-            r
-        };
+        drop(payload);
+        let responses = answer(peer, msg).unwrap_or_else(|e| vec![error_message(&e)]);
         for r in &responses {
-            write_frame(&mut stream, r)?;
+            match write_frame(&mut stream, r) {
+                // Too large for a frame: tell the peer instead of hanging up.
+                Err(e @ Error::Protocol(_)) => write_frame(&mut stream, &error_message(&e))?,
+                other => other?,
+            }
         }
     }
     Ok(())
+}
+
+/// Run the coordinator server process.
+pub fn run_coordinator(flags: &std::collections::HashMap<String, String>) -> Result<()> {
+    let listen = args::req(flags, "listen")?;
+    let lease_ns = args::num(flags, "lease-ns", 20_000_000_000)?;
+    let listener = TcpListener::bind(listen)?;
+    let mut coord = Coordinator::new(lease_ns);
+    let snap = args::opt(flags, "snapshot").map(PathBuf::from);
+    if let Some(p) = &snap {
+        coord.load_state(p)?;
+        // The new epoch counts from now on, also if nothing else changes
+        // before the next restart.
+        coord.save_state(p)?;
+    }
+    let coord = Mutex::new(coord);
+    log(format_args!(
+        "coordinator listening on {} (lease {lease_ns}ns)",
+        listener.local_addr()?
+    ));
+    serve(listener, move |peer, mut msg| {
+        if let Message::Register { addr, .. } = &mut msg {
+            *addr = reachable_address(addr, peer);
+        }
+        coord
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .handle_durable(&msg, snap.as_deref())
+    })
+}
+
+/// The address at which other nodes can reach a node. One that listens on all
+/// interfaces only knows its port; its address is the one it connects from.
+fn reachable_address(addr: &str, peer: IpAddr) -> String {
+    match addr.parse::<SocketAddr>() {
+        Ok(a) if a.ip().is_unspecified() => SocketAddr::new(peer, a.port()).to_string(),
+        _ => addr.to_string(),
+    }
 }
 
 /// Run a storage node server process.
@@ -141,22 +211,35 @@ pub fn run_node(flags: &std::collections::HashMap<String, String>) -> Result<()>
     let store = args::req(flags, "store")?;
     let lease_ns = args::num(flags, "lease-ns", 20_000_000_000)?;
     let capacity = args::num(flags, "capacity", 1 << 30)?;
+    // Peers may connect as soon as the node is registered, so it listens first.
+    let listener = TcpListener::bind(listen)?;
+    let local = listener.local_addr()?;
     let tc = open_store(store, capacity)?;
-    let node = Arc::new(Node::new(
+    let mut node = Node::new(
         node_id.to_string(),
-        listen.to_string(),
+        local.to_string(),
         coord_addr.to_string(),
         tc,
         lease_ns,
-    ));
-    match node.register() {
+    );
+    let mut epoch = match node.register() {
         Ok(Message::Hello {
             epoch,
             boot_id,
             node_id,
+            addr,
             ..
         }) => {
-            eprintln!("tensorcache node {node_id} registered (epoch {epoch}, boot {boot_id})");
+            log(format_args!(
+                "node {node_id} registered (epoch {epoch}, boot {boot_id})"
+            ));
+            node.node_addr = addr;
+            epoch
+        }
+        Ok(Message::Error { message, .. }) => {
+            return Err(Error::Authority(format!(
+                "the coordinator refused the registration: {message}"
+            )))
         }
         Ok(other) => {
             return Err(Error::Protocol(format!(
@@ -165,47 +248,45 @@ pub fn run_node(flags: &std::collections::HashMap<String, String>) -> Result<()>
             )))
         }
         Err(e) => return Err(Error::Io(format!("coordinator handshake failed: {e}"))),
-    }
-    let listener = TcpListener::bind(listen)?;
-    eprintln!("tensorcache node {node_id} serving on {listen}");
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let node = Arc::clone(&node);
-        std::thread::spawn(move || {
-            let _ = serve_node_connection(stream, &node);
-        });
-    }
-    Ok(())
+    };
+    log(format_args!("node {node_id} serving on {local}"));
+    let node = Arc::new(node);
+    let registered = Arc::clone(&node);
+    std::thread::Builder::new().spawn(move || {
+        let mut reachable = true;
+        loop {
+            std::thread::sleep(HEARTBEAT_INTERVAL);
+            match registered.keep_registered(epoch) {
+                Ok(current) => {
+                    if current != epoch || !reachable {
+                        log(format_args!("node registered again (epoch {current})"));
+                    }
+                    epoch = current;
+                    reachable = true;
+                }
+                Err(e) => {
+                    if reachable {
+                        log(format_args!("no answer from the coordinator: {e}"));
+                    }
+                    reachable = false;
+                }
+            }
+        }
+    })?;
+    serve(listener, move |_, msg| node.handle_peer(&msg))
 }
 
-fn serve_node_connection(mut stream: TcpStream, node: &Node) -> Result<()> {
-    while let Ok(Some((t, payload))) = read_frame(&mut stream) {
-        let msg = match Message::decode(t, &payload) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = write_frame(
-                    &mut stream,
-                    &Message::Error {
-                        code: "protocol".into(),
-                        message: e.to_string(),
-                    },
-                );
-                break;
-            }
-        };
-        let responses = match node.handle_peer(&msg) {
-            Ok(r) => r,
-            Err(e) => vec![Message::Error {
-                code: e.kind().into(),
-                message: e.to_string(),
-            }],
-        };
-        for r in &responses {
-            write_frame(&mut stream, r)?;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_on_all_interfaces_is_registered_with_its_own_address() {
+        let peer: IpAddr = "10.1.2.3".parse().unwrap();
+        let reachable = |addr: &str| reachable_address(addr, peer);
+        assert_eq!(reachable("0.0.0.0:9001"), "10.1.2.3:9001");
+        assert_eq!(reachable("[::]:9001"), "10.1.2.3:9001");
+        assert_eq!(reachable("192.168.0.5:9001"), "192.168.0.5:9001");
+        assert_eq!(reachable("node-a:9001"), "node-a:9001");
     }
-    Ok(())
 }

@@ -52,6 +52,10 @@ eviction keep-score weighs reuse count, recency, reconstruction cost, size,
 priority, durability, and tier pressure; ordering is deterministic (ties broken
 by object id). No HashMap iteration order is used.
 
+Eviction only removes the host copy. A durable object keeps its persistent copy
+and a promoted object its device copy; an object without any other copy is gone.
+An object larger than the whole host tier is refused before anything is evicted.
+
 ## Persistence atomicity
 
 A manifest is written to a temp file, flushed, then renamed into place. It is
