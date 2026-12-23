@@ -114,7 +114,7 @@ tc.verify(&oid)?;                                // integrity across placements
 
 ## Testing
 
-All 147 tests across the workspace pass, including real multi-process
+All 156 tests across the workspace pass, including real multi-process
 coordinator/node tests and real CUDA validation on an NVIDIA GeForce RTX 5090. Run the full workspace suite:
 
 ```

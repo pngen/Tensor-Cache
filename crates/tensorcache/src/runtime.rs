@@ -462,6 +462,9 @@ impl TensorCache {
             let bytes = self.materialize_payload(&s, oid)?;
             self.add_placement(&mut s, oid, &target, &bytes)?;
         }
+        // The lower copy may have been damaged since it was made, and it is
+        // about to be the one that is left.
+        self.materialize_from(&s, oid, &target)?;
         self.remove_placement(&mut s, oid, from)?;
         drop(s);
         Ok(())
@@ -503,11 +506,17 @@ impl TensorCache {
     pub fn delete(&self, oid: &ObjectId) -> Result<()> {
         let mut s = self.lock();
         let key = oid.to_hex();
-        if let (false, Some(store)) = (s.entries.contains_key(&key), &self.persistent) {
+        let entry = s.entries.get(&key);
+        if let (false, Some(store)) = (entry.is_some_and(Entry::is_durable), &self.persistent) {
             if store.has_manifest(&key)? {
                 // Its blocks go at the next start, when no other object
                 // refers to them.
-                return store.remove_manifest(&key);
+                store.remove_manifest(&key)?;
+                if entry.is_none() {
+                    return Ok(());
+                }
+                // The object was registered again after it could not be
+                // loaded: that copy goes as well.
             }
         }
         let mut tiers = self.get_meta(&s, oid)?.placement_tiers();
@@ -635,8 +644,8 @@ impl TensorCache {
         // while there is one.
         if rejected == 0 {
             store.remove_unused_blocks(&metas);
+            s.unloaded_blocks.clear();
         }
-        s.unloaded_blocks.clear();
         for meta in metas {
             let oid = match ObjectId::from_hex(&meta.object_id) {
                 Ok(o) => o,
@@ -647,7 +656,12 @@ impl TensorCache {
             };
             // Already loaded: recovering again must not take a second set of
             // block references or replace a live entry.
-            if s.entries.contains_key(&oid.to_hex()) {
+            if let Some(durable) = s.entries.get(&oid.to_hex()).map(Entry::is_durable) {
+                if !durable {
+                    // Registered again after it could not be loaded.
+                    s.unloaded_blocks
+                        .extend(meta.blocks.iter().map(|b| b.content_hash));
+                }
                 continue;
             }
             if !blocks_exist(store, &meta.blocks) {
@@ -921,7 +935,12 @@ impl TensorCache {
                     Placement::Accelerator { device } => {
                         let be = self.backend(&device.backend)?;
                         let bs = device.bytes;
-                        be.free(device)?;
+                        if let Err(failure) = be.free(device) {
+                            // The copy cannot be used any more. Without another
+                            // one the object is a miss, not a hit without data.
+                            s.drop_if_absent(&oid.to_hex());
+                            return Err(failure);
+                        }
                         s.accel_used = s.accel_used.saturating_sub(bs as u64);
                     }
                     Placement::Persistent => {
@@ -998,6 +1017,22 @@ impl TensorCache {
         Err(Error::AdmissionRejected(
             "no capacity after eviction".into(),
         ))
+    }
+}
+
+impl Drop for TensorCache {
+    /// Give the device buffers back. A backend releases one only in `free`.
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        for (_, entry) in state.entries.drain() {
+            for placement in entry.placements {
+                if let Placement::Accelerator { device } = placement {
+                    if let Some(backend) = self.backends.get(&device.backend) {
+                        let _ = backend.free(device);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1541,6 +1576,7 @@ mod tests {
     struct Faults {
         fail_h2d: std::sync::atomic::AtomicBool,
         corrupt_d2h: std::sync::atomic::AtomicBool,
+        fail_free: std::sync::atomic::AtomicBool,
     }
 
     /// A device backend whose copies can be made to fail or to return damaged
@@ -1597,6 +1633,13 @@ mod tests {
             self.inner.fill(dev, bytes, value)
         }
         fn free(&self, dev: DeviceBuffer) -> Result<()> {
+            if self
+                .faults
+                .fail_free
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::Backend("injected free failure".into()));
+            }
             self.inner.free(dev)
         }
     }
@@ -1642,6 +1685,38 @@ mod tests {
         assert_eq!(device.bytes_allocated(), 1024);
         tc.delete(&oid).unwrap();
         assert_eq!(device.bytes_allocated(), 0);
+    }
+
+    #[test]
+    fn a_failed_device_free_leaves_no_entry_without_data() {
+        use std::sync::atomic::Ordering;
+        let (tc, accel, _device, faults) = with_faulty_device(None);
+        let compat = f32_compat(vec![16, 16]);
+        let oid = tc
+            .register("ns", "dev", 1, compat.clone(), &block(8))
+            .unwrap();
+        tc.promote(&oid, &accel).unwrap();
+        faults.fail_free.store(true, Ordering::SeqCst);
+        assert!(matches!(tc.evict(&oid), Err(Error::Backend(_))));
+        assert!(
+            matches!(tc.lookup("ns", "dev", 1, &compat), Err(Error::NotFound(_))),
+            "a hit without data"
+        );
+        // Once recomputed it can be cached again.
+        tc.register("ns", "dev", 1, compat, &block(8)).unwrap();
+        assert_eq!(tc.restore(&oid, &Tier::Host).unwrap(), block(8));
+    }
+
+    #[test]
+    fn a_dropped_runtime_returns_its_device_buffers() {
+        let (tc, accel, device, _faults) = with_faulty_device(None);
+        let oid = tc
+            .register("ns", "dev", 1, f32_compat(vec![16, 16]), &block(5))
+            .unwrap();
+        tc.promote(&oid, &accel).unwrap();
+        assert_eq!(device.bytes_allocated(), 1024);
+        drop(tc);
+        assert_eq!(device.bytes_allocated(), 0, "device memory is lost");
     }
 
     #[test]

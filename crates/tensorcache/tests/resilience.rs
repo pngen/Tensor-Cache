@@ -228,6 +228,22 @@ fn a_start_removes_blocks_without_a_record() {
 }
 
 #[test]
+fn a_demotion_keeps_the_object_when_the_lower_copy_is_damaged() {
+    let dir = TempDir::new("demote-damaged");
+    let tc = open(1 << 20, Some((&dir, 1 << 20)));
+    let a = put(&tc, "a", &[1]).unwrap();
+    tc.persist(&a).unwrap();
+    let path = dir.0.join("blocks").join(hash(&data(&[1])).to_hex());
+    std::fs::write(&path, data(&[2])).unwrap();
+    assert!(tc.demote(&a, &Tier::Host).is_err());
+    assert_eq!(
+        tc.read(&a).unwrap(),
+        data(&[1]),
+        "the good copy was dropped"
+    );
+}
+
+#[test]
 fn a_damaged_record_is_counted_and_can_be_deleted() {
     let dir = TempDir::new("damaged-record");
     let a = {
@@ -275,6 +291,63 @@ fn an_object_over_the_budget_keeps_its_blocks() {
     };
     let tc = open(1 << 20, Some((&dir, 1 << 20)));
     tc.verify(&left).expect("a shared block was deleted");
+}
+
+/// A store with the objects a = [1, 2] and b = [1, 3], opened with a budget for
+/// one of them. Returns the runtime, the loaded object and the other one, which
+/// is registered again.
+fn open_with_one_registered_again(dir: &TempDir) -> (TensorCache, ObjectId, ObjectId) {
+    {
+        let tc = open(1 << 20, Some((dir, 1 << 20)));
+        for (key, seeds) in [("a", [1, 2]), ("b", [1, 3])] {
+            tc.persist(&put(&tc, key, &seeds).unwrap()).unwrap();
+        }
+    }
+    let tc = open(1 << 20, Some((dir, 2048)));
+    let id = |key| Address::new("ns", key, 1).object_id();
+    let (loaded, left) = match put(&tc, "a", &[1, 2]) {
+        Ok(a) => (id("b"), a),
+        Err(_) => (id("a"), put(&tc, "b", &[1, 3]).unwrap()),
+    };
+    (tc, loaded, left)
+}
+
+#[test]
+fn a_deleted_object_that_was_registered_again_does_not_return() {
+    let dir = TempDir::new("deleted-returns");
+    let (tc, _, left) = open_with_one_registered_again(&dir);
+    tc.delete(&left).unwrap();
+    assert!(tc.metadata(&left).is_err());
+    drop(tc);
+    let tc = open(1 << 20, Some((&dir, 1 << 20)));
+    assert!(tc.metadata(&left).is_err(), "the deleted object is back");
+    assert_eq!(tc.resources().object_count, 1);
+}
+
+#[test]
+fn a_second_recovery_keeps_the_blocks_of_an_object_over_the_budget() {
+    let dir = TempDir::new("recover-twice");
+    let (tc, loaded, left) = open_with_one_registered_again(&dir);
+    tc.recover().unwrap();
+    tc.delete(&loaded).unwrap();
+    drop(tc);
+    let tc = open(1 << 20, Some((&dir, 1 << 20)));
+    tc.verify(&left).expect("a shared block was deleted");
+}
+
+#[test]
+fn a_record_folder_that_cannot_be_listed_costs_no_blocks() {
+    let dir = TempDir::new("no-listing");
+    let tc = open(1 << 20, Some((&dir, 1 << 20)));
+    let a = put(&tc, "a", &[1]).unwrap();
+    tc.persist(&a).unwrap();
+    let (records, away) = (dir.0.join("manifests"), dir.0.join("away"));
+    std::fs::rename(&records, &away).unwrap();
+    let report = tc.recover().unwrap();
+    std::fs::rename(&away, &records).unwrap();
+    assert_eq!(dir.blocks(), 1, "the blocks of stored objects were removed");
+    assert_eq!(report.skipped, 1);
+    tc.verify(&a).unwrap();
 }
 
 #[test]

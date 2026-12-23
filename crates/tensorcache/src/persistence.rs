@@ -60,7 +60,8 @@ pub struct PersistEntryMeta {
 pub struct Recovered {
     /// The metadata of every valid manifest.
     pub metas: Vec<PersistEntryMeta>,
-    /// Manifests that cannot be read or are damaged.
+    /// Manifests that cannot be read or are damaged. A folder that cannot be
+    /// listed counts as one.
     pub rejected: u64,
 }
 
@@ -270,9 +271,16 @@ impl PersistentStore {
         let mut out = Recovered::default();
         let entries = match fs::read_dir(&self.manifests_dir) {
             Ok(d) => d,
-            Err(_) => return out,
+            Err(_) => {
+                out.rejected = 1;
+                return out;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                out.rejected += 1;
+                break;
+            };
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("manifest") {
                 continue;

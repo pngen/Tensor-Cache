@@ -17,7 +17,7 @@ limitations.
 - `cargo build --release` : clean release build, zero warnings.
 - `cargo build --features cuda -p tensorcache-cli` : builds the CUDA feature.
 - `cargo build --examples --workspace` : all examples build; zero warnings.
-- `cargo test --workspace` : **147 tests pass**, 0 failed, 0 ignored.
+- `cargo test --workspace` : **156 tests pass**, 0 failed, 0 ignored.
 - `cargo test -p tensorcache-cuda` : 2 real CUDA tests pass on the RTX 5090.
 - `cargo test -p tensorcache-cuda --test cuda_runtime` : 2 runtime+CUDA tests
   pass on the RTX 5090.

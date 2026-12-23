@@ -43,6 +43,17 @@ pub fn connect(addr: &str, timeout: Duration) -> Result<TcpStream> {
     Err(last)
 }
 
+/// Whether the peer has ended a connection on which it has nothing to say.
+fn has_ended(stream: &TcpStream) -> Result<bool> {
+    stream.set_nonblocking(true)?;
+    let peeked = stream.peek(&mut [0u8; 1]);
+    stream.set_nonblocking(false)?;
+    Ok(match peeked {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    })
+}
+
 /// A storage node identity and coordinator binding.
 pub struct Node {
     pub node_id: String,
@@ -353,7 +364,17 @@ impl Node {
         let (t, payload) = read_frame(&mut stream)?
             .ok_or_else(|| Error::Protocol("owner closed connection".into()))?;
         match Message::decode(t, &payload)? {
-            Message::FetchReply { data, crc, .. } => {
+            Message::FetchReply {
+                object_id: answered,
+                data,
+                crc,
+            } => {
+                // The caller caches the bytes under the object it asked for.
+                if answered != object_id {
+                    return Err(Error::Protocol(format!(
+                        "the owner answered for object {answered}"
+                    )));
+                }
                 if crc32c(&data) != crc {
                     return Err(Error::Integrity("fetch payload CRC mismatch".into()));
                 }
@@ -449,33 +470,53 @@ impl Node {
                     &compat.encode(),
                     &data,
                 )?;
-                // Acknowledge to the coordinator on the same connection.
+                // Acknowledge to the coordinator, on the same connection unless
+                // it has ended during the transfer: the coordinator closes one
+                // that is idle for too long, and all of them when it stops. An
+                // acknowledgement sent there would be lost without an error.
+                if has_ended(&stream)? {
+                    stream = self.connect(&self.coordinator_addr)?;
+                }
                 write_frame(
                     &mut stream,
                     &Message::MigrateAck {
                         object_id,
-                        new_owner,
+                        new_owner: new_owner.clone(),
                         fence,
                     },
                 )?;
                 // Ownership has moved only once the coordinator has taken the
                 // acknowledgement. It answers one it rejects with an error and
-                // otherwise just finishes the connection, so wait for that
-                // before reporting the migration as done.
-                stream
-                    .shutdown(std::net::Shutdown::Write)
-                    .map_err(|e| Error::Io(e.to_string()))?;
-                match read_frame(&mut stream)? {
-                    None => Ok(()),
-                    Some((t, payload)) => match Message::decode(t, &payload)? {
-                        Message::Error { message, .. } => Err(Error::Migration(format!(
-                            "coordinator rejected the migration: {message}"
-                        ))),
-                        other => Err(Error::Protocol(format!(
-                            "unexpected migrate-ack reply {:?}",
-                            other.msg_type()
-                        ))),
+                // is silent about one it accepts. The end of the connection
+                // proves nothing, because a coordinator that stopped ends it
+                // too, so ask for the owner before reporting the migration as
+                // done.
+                write_frame(
+                    &mut stream,
+                    &Message::Lookup {
+                        namespace: meta.namespace,
+                        key: meta.key,
+                        generation: meta.generation,
+                        compat: compat.encode(),
                     },
+                )?;
+                let (t, payload) = read_frame(&mut stream)?.ok_or_else(|| {
+                    Error::Migration("coordinator closed before it confirmed the migration".into())
+                })?;
+                match Message::decode(t, &payload)? {
+                    Message::LookupResult { owner, .. } if owner.as_ref() == Some(&new_owner) => {
+                        Ok(())
+                    }
+                    Message::LookupResult { .. } => Err(Error::Migration(format!(
+                        "the coordinator did not record {new_owner} as the owner"
+                    ))),
+                    Message::Error { message, .. } => Err(Error::Migration(format!(
+                        "coordinator rejected the migration: {message}"
+                    ))),
+                    other => Err(Error::Protocol(format!(
+                        "unexpected migrate-ack reply {:?}",
+                        other.msg_type()
+                    ))),
                 }
             }
             Message::Error { message, .. } => Err(Error::Protocol(message)),
@@ -501,6 +542,7 @@ pub use crate::protocol::MsgType;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::Coordinator;
     use crate::dtype::Dtype;
     use crate::geometry::{Layout, Shape};
     use crate::runtime::RuntimeConfig;
@@ -573,14 +615,22 @@ mod tests {
         peer.join().unwrap()
     }
 
+    /// What a coordinator does with the acknowledgement of a migration.
+    #[derive(Clone, Copy, PartialEq)]
+    enum OnAck {
+        Accept,
+        Reject,
+        /// It stops before it has recorded the new owner.
+        Stop,
+    }
+
     /// A coordinator that answers one Migrate request with an instruction for
-    /// `target_addr`, then takes the node's acknowledgement and either accepts
-    /// it (finishes the connection) or rejects it with an error. Reports
-    /// whether an acknowledgement arrived.
+    /// `target_addr`, takes the node's acknowledgement and then answers a
+    /// question for the owner. Reports whether an acknowledgement arrived.
     fn spawn_coordinator(
         listener: TcpListener,
         target_addr: String,
-        reject_ack: bool,
+        on_ack: OnAck,
     ) -> JoinHandle<bool> {
         std::thread::spawn(move || {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -602,18 +652,34 @@ mod tests {
                 &mut stream,
                 &Message::Migrate {
                     object_id,
-                    new_owner,
+                    new_owner: new_owner.clone(),
                     new_owner_addr: target_addr,
                     fence: fence + 1,
                 },
             );
             let acked = matches!(read_frame(&mut stream), Ok(Some((MsgType::MigrateAck, _))));
-            if acked && reject_ack {
+            if !acked || on_ack == OnAck::Stop {
+                return acked;
+            }
+            let mut owner = new_owner;
+            if on_ack == OnAck::Reject {
+                owner = "n1".into();
                 let _ = write_frame(
                     &mut stream,
                     &Message::Error {
                         code: "authority".into(),
                         message: "migration ack mismatch".into(),
+                    },
+                );
+            }
+            if let Ok(Some((MsgType::Lookup, _))) = read_frame(&mut stream) {
+                let _ = write_frame(
+                    &mut stream,
+                    &Message::LookupResult {
+                        found: true,
+                        owner: Some(owner),
+                        owner_addr: None,
+                        generation: 1,
                     },
                 );
             }
@@ -628,7 +694,7 @@ mod tests {
         // claimed instead.
         let (owner_listener, owner_addr) = listener();
         let (other_listener, other_addr) = listener();
-        let coordinator = spawn_coordinator(coord_listener, owner_addr.clone(), false);
+        let coordinator = spawn_coordinator(coord_listener, owner_addr.clone(), OnAck::Accept);
         let owner = spawn_peer(owner_listener);
         let other = spawn_peer(other_listener);
         let (node, oid) = node_with_object(coord_addr);
@@ -651,7 +717,7 @@ mod tests {
     fn migration_fails_when_the_coordinator_rejects_the_acknowledgement() {
         let (coord_listener, coord_addr) = listener();
         let (owner_listener, owner_addr) = listener();
-        let coordinator = spawn_coordinator(coord_listener, owner_addr.clone(), true);
+        let coordinator = spawn_coordinator(coord_listener, owner_addr.clone(), OnAck::Reject);
         let owner = spawn_peer(owner_listener);
         let (node, oid) = node_with_object(coord_addr);
 
@@ -665,5 +731,108 @@ mod tests {
             matches!(result, Err(Error::Migration(_))),
             "ownership did not move, so the migration must not succeed: {result:?}"
         );
+    }
+
+    #[test]
+    fn migration_moves_ownership_after_the_coordinator_ended_the_connection() {
+        let (coord_listener, coord_addr) = listener();
+        let (owner_listener, owner_addr) = listener();
+        let (node, oid) = node_with_object(coord_addr.clone());
+        let mut c = Coordinator::new(1_000_000_000);
+        c.handle(&Message::Create {
+            namespace: "ns".into(),
+            key: "k".into(),
+            generation: 1,
+            byte_len: 1024,
+            compat: vec![],
+            node_id: "n1".into(),
+        })
+        .unwrap();
+        let (ended, connection_ended) = std::sync::mpsc::channel();
+        let coordinator = std::thread::spawn(move || {
+            let mut first = coord_listener.accept().unwrap().0;
+            let (t, payload) = read_frame(&mut first).unwrap().unwrap();
+            let reply = c.handle(&Message::decode(t, &payload).unwrap()).unwrap();
+            write_frame(&mut first, &reply[0]).unwrap();
+            // As after its idle limit. What arrives here now is never read.
+            first.shutdown(std::net::Shutdown::Write).unwrap();
+            ended.send(()).unwrap();
+            let mut second = coord_listener.accept().unwrap().0;
+            while let Ok(Some((t, payload))) = read_frame(&mut second) {
+                for reply in c.handle(&Message::decode(t, &payload).unwrap()).unwrap() {
+                    write_frame(&mut second, &reply).unwrap();
+                }
+            }
+            (c, coord_listener)
+        });
+        let owner = std::thread::spawn(move || {
+            let mut stream = owner_listener.accept().unwrap().0;
+            read_frame(&mut stream).unwrap().unwrap();
+            connection_ended.recv().unwrap();
+            let object_id = String::new();
+            write_frame(&mut stream, &Message::StoreAck { object_id }).unwrap();
+        });
+
+        let result = node.migrate(&oid, "n2", &owner_addr, 0);
+        // Ends the wait for a second connection when the node opened none.
+        drop(TcpStream::connect(&coord_addr));
+        let (mut c, _listener) = coordinator.join().unwrap();
+        owner.join().unwrap();
+
+        result.unwrap();
+        let found = c
+            .handle(&Message::Lookup {
+                namespace: "ns".into(),
+                key: "k".into(),
+                generation: 1,
+                compat: vec![],
+            })
+            .unwrap();
+        assert!(
+            matches!(&found[0], Message::LookupResult { owner: Some(o), .. } if o == "n2"),
+            "the migration succeeded and the owner is still {found:?}"
+        );
+    }
+
+    #[test]
+    fn migration_fails_when_the_coordinator_stops_before_it_confirms() {
+        let (coord_listener, coord_addr) = listener();
+        let (owner_listener, owner_addr) = listener();
+        let coordinator = spawn_coordinator(coord_listener, owner_addr.clone(), OnAck::Stop);
+        let owner = spawn_peer(owner_listener);
+        let (node, oid) = node_with_object(coord_addr);
+
+        let result = node.migrate(&oid, "n2", &owner_addr, 0);
+        let acked = coordinator.join().unwrap();
+        stop_peer(&owner_addr, owner);
+
+        assert!(acked, "the acknowledgement reaches the coordinator");
+        assert!(
+            result.is_err(),
+            "nobody confirmed the new owner, so the migration must not succeed"
+        );
+    }
+
+    #[test]
+    fn a_fetch_answer_for_another_object_is_refused() {
+        let (owner_listener, owner_addr) = listener();
+        let owner = std::thread::spawn(move || {
+            let (mut stream, _) = owner_listener.accept().unwrap();
+            read_frame(&mut stream).unwrap();
+            let data = vec![7u8; 1024];
+            let crc = crc32c(&data);
+            let object_id = Address::new("ns", "other", 1).object_id().to_hex();
+            let reply = Message::FetchReply {
+                object_id,
+                data,
+                crc,
+            };
+            write_frame(&mut stream, &reply).unwrap();
+        });
+        let (node, oid) = node_with_object("127.0.0.1:1".into());
+
+        let result = node.fetch_from(&owner_addr, &oid, &[]);
+        owner.join().unwrap();
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
     }
 }
